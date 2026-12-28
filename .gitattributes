@@ -1,0 +1,14 @@
+** filter=git-crypt diff=git-crypt
+*  filter=git-crypt diff=git-crypt
+
+vendor/** filter=none diff=none
+
+.git/**        filter=none      diff=none
+.gitattributes filter=none      diff=none
+.gitignore     filter=none      diff=none
+.gitmodules    filter=none      diff=none
+.git-crypt/**  filter=none      diff=none
+
+README.md filter=none      diff=none
+LICENSE   filter=none      diff=none
+
