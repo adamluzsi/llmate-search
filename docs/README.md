@@ -142,7 +142,11 @@ sequenceDiagram
 
 ### The thorough way
 
-`Find` and `FindRelated` have a model judge every candidate (up to 50) on its whole text. They give a level (`heavily_related`, `partially_related`, `same_domain_only`, `unrelated`), a reason and quotes, and take minutes on a local model.
+`Find` and `FindRelated` return [Go iterators](integration.md#iterate-over-whole-document-judgements). When iteration starts, a model judges each candidate on its whole text and ranking finishes before the first result. This can take minutes on a local model.
+
+- `Find` yields every `Match`, including clear misses. A verdict has a level (`heavily_related`, `partially_related`, `same_domain_only`, `unrelated`), a reason and quotes.
+- `FindRelated` yields up to `n` related notes (all if `n <= 0`), then **all** undecided notes. Each `Finding` embeds its `Match`.
+- Check the iterator error first. Only a successful, empty `FindRelated` iteration means none of the checked candidates was related or undecided.
 
 ## Using it
 
