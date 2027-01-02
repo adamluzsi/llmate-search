@@ -9,13 +9,13 @@ A Go library which finds the documents relevant to a task or a conversation, amo
 
 The library's work ends at finding. What you do with a found document is up to you.
 
-**State (2027-01-01):** ready for integration and evaluation. Tested with fakes, recorded model answers and PostgreSQL. Real-world accuracy and large-collection capacity are still [release gates](../PLAN.md).
+**State (2027-01-02):** for integration and evaluation. Fakes, recorded model answers, PostgreSQL tests and synthetic capacity runs check different parts of the library. They don't establish accuracy on your notes or capacity for your workload. See the [release plan](../PLAN.md).
 
 In the code a document is a `search.Text` (an ID and Markdown or plain text), and is also called a note.
 
 ## The big picture
 
-The slow work is done once per document, when it is added. A query uses what that work produced.
+Do as much work as possible once per document, in the background. A query uses what that work produced, then checks and orders the candidates. What counts is finding the right documents, putting the most helpful first and giving a true reason when asked for one.
 
 ```mermaid
 flowchart TD
@@ -26,9 +26,9 @@ flowchart TD
         J -->|analyse by subject and embed| I[(Index)]
         J -.->|label, optional| C[(Tags)]
     end
-    subgraph querying["Looking up: seconds"]
+    subgraph querying["Looking up with an assessor"]
         IN[Task or conversation] --> S[Search]
-        S --> CK[Check candidates, five per model call]
+        S --> CK[Check candidates, up to five per model call]
         CK --> OUT[Related documents, or nothing]
     end
     I --> S
@@ -37,7 +37,7 @@ flowchart TD
 
 ## Adding a document
 
-`Add` saves the document and queues it, without any model call. `BackgroundJob` does the rest.
+With a `Queue`, `Add` saves the document and queues it, without any model call. `BackgroundJob` does the rest. Without a queue, `Add` processes the document before it returns.
 
 ```mermaid
 sequenceDiagram
@@ -51,10 +51,16 @@ sequenceDiagram
 
     App->>Engine: Add(document)
     Engine->>Texts: Save
+    opt Texts supplies processing states
+        Engine->>Texts: Record a new pending request
+    end
     Engine->>Queue: Publish a job
     Engine-->>App: done, no model calls
 
     Queue->>Job: next job, first in first out
+    opt Texts supplies processing states
+        Job->>Texts: Claim the request if still current
+    end
     Job->>Texts: FindByID
     Job->>Index: FindByID
     alt new or outdated
@@ -65,32 +71,33 @@ sequenceDiagram
     opt a Labeler is set
         Job->>Model: ToTextTags
     end
-    alt processed
-        Job->>Queue: ACK
-    else failed, attempts left
-        Job->>Queue: publish again after a pause, then ACK
-    else invalid, still too long, or given up
-        Job->>Queue: log and ACK
+    opt Texts supplies processing states
+        Job->>Texts: Record the outcome or return to pending
     end
+    opt retry after a pause
+        Job->>Queue: Publish another attempt for the same request
+    end
+    Job->>Queue: ACK
 ```
 
 - **Sub-texts.** The unit of search is not the whole document but its parts about one subject, built from the document's own words.
 - **Long Markdown.** If the analysis model reports that the note is too long, the engine retries in smaller groups of blocks, retaining headings and source offsets. An oversized block is indexed without inventing a subject. This fallback is marked incomplete, not silently truncated.
 - **Only what changed.** A document is processed again when its text, the analysis model or prompt, or your domain list changes. Complete, current analyses are reused. Structural fallbacks are retried on later processing.
-- **Failures.** A job is tried ten times over about eight minutes. After that it is logged and dropped, and `Reprocess` tries again.
-- **No queue?** Then `Add` processes the document before it returns.
-- **Transactions.** With PostgreSQL and a queue on the same connection, `Add` commits the note and job together. It can join your transaction. Background workers check the source again before publishing, so older content cannot replace newer work.
-- **Removing.** `Remove` deletes the document, its index entry and its metadata. `Forget` keeps the document.
-- **A new embedding model or embedding prefix** needs `Migrate`, not `Reprocess`. Pause writers and workers for the final switch. See [integration](integration.md#change-embedding-space).
-- **Upgrading.** Run the repository migrations, then `Reprocess` with listable sources (CLI `index`) to reach previously missing documents. After processing, `CheckIndex` (CLI `check`) lists missing, stale, incomplete, invalid, orphaned or incompatible IDs. It scans both stores and embeds one fixed query; it doesn't distinguish pending jobs from failed ones.
+- **Transactions.** With `postgresql.Texts` and `postgresql.Queue` on the same connection, `Add` commits the note, pending request and job together. It can join your transaction. Workers recheck the source and their claim before publishing the index entry.
+- **What happened to a job?** PostgreSQL supplies the optional `search.ProcessingSource`. Read `texts.ProcessingStates().FindByID(ctx, id)` after commit to distinguish `pending` and `processing` from `indexed`, `incomplete` or `failed`, even after restart. The [journal](processing.md) keeps the latest request per ID. Each new request advances its generation, even for identical text. This isn't the index generation.
+- **Failures.** By default `BackgroundJob` allows ten attempts over about eight minutes for retryable failures. Invalid text and a remaining `ErrTextTooLong` aren't retried automatically. A document can be searchable but `incomplete`, for example after a labelling failure. Inspect the outcome and retry with `Schedule` or `Reprocess`.
+- **Removing.** `Remove` deletes the document, its index entry and any configured metadata. `Forget` keeps the document. The journal retains `removed` or `forgotten` so old jobs don't undo the change.
+- **Upgrading.** Upgrade producers and workers together. Run the repository migrations before starting them. `Texts.Migrate` steps 2 and 3 create the journal and add its source hash but don't backfill it. Use `Reprocess` with listable sources (CLI `index`) to reach missing documents. Wait for workers and check outcomes.
+- **Coverage.** `CheckIndex` (CLI `check`) scans both stores and embeds one fixed query. It lists missing, stale, incomplete, invalid, orphaned or incompatible IDs. It doesn't check job status, optional enrichment or relevance.
+- **Changing embedding space.** A new model, vector dimension or embedding prefix needs migration, not `Reprocess`. Follow [PostgreSQL generations](index-generations.md), [directory migration](directory-migrations.md) or the [paused procedure for other stores](integration.md#unmanaged-stores-only).
 
 ## Looking up
 
 ```mermaid
 flowchart TD
-    A[Input text] --> B[Cut a long input into pieces of up to 2000 characters]
-    B --> C["Search each piece: meaning and words"]
-    C --> D[Take the next five candidates]
+    A[Input text] --> B[Split long inputs between blocks at about 2000 characters]
+    B --> C["Search each piece: sub-text vectors and BM25"]
+    C --> D[Take up to five more candidates]
     D --> E[Make a card of each]
     E --> F["One model call: which share a topic, and which helps most"]
     F --> G{Check more?}
@@ -103,7 +110,7 @@ flowchart TD
     M --> N
 ```
 
-The same as a sequence:
+The usual path for a short task, with an `Assessor` and a `Ranker`:
 
 ```mermaid
 sequenceDiagram
@@ -119,36 +126,43 @@ sequenceDiagram
         Engine->>Embedder: ToQueryEmbedding
         Engine->>Index: Best passages by vector and words, grouped by document
         loop five candidates at a time, while needed
-            Engine->>Texts: FindByID
-            Engine->>Index: FindByID, for the card
-            Engine->>Decider: ToAssessments(piece, five cards)
+            Engine->>Texts: Read the notes of this group
+            Engine->>Index: FindByID, for each card
+            Engine->>Decider: ToAssessments(piece, cards)
             Decider-->>Engine: shares a topic, score
         end
     end
     opt related documents from several calls
         Engine->>Decider: ToRanking(the best of each call)
     end
-    Engine-->>App: related documents in order, or nothing
+    Engine->>Texts: Recheck revisions of all checked notes
+    Engine-->>App: Related, Undecided, RankErr and Coverage, or error
 ```
 
-**The card** is what the model reads of a document: its title, the subjects which the search matched with their definitions, the names of its other subjects, and words which no subject claimed. A document of up to 600 characters follows in full. A long one is normally checked by its card alone. `LookupEvidence` (experimental, off by default) adds the matched source passages under their headings. This can recover a detail lost from a summary, but can also cost more model calls.
+**The search** takes distinct documents in turn from the vector and word lists, keeping the best passage from each matching channel. Each piece gets up to `MaxCandidates` (default 50). A single block longer than 2,000 characters stays whole.
+
+**The card** is what the assessor reads of a document: its title, the subjects which the search matched with their definitions, the names of its other subjects, and matched or short passages which no subject claimed. A document of up to 600 characters follows in full. A long one is normally checked by its card alone. `LookupEvidence` (experimental, off by default) adds the matched source passages under their headings. This can recover a detail lost from a summary, but can also cost more model calls.
+
+**The decision** by default is whether the document shares a topic (probability at least 0.5), not whether it solves the task. Helpfulness scores compare documents only within the same call against the whole task. Set a `Ranker` to compare across calls. Without an assessor, or if assessment is unsupported, the model judges whole documents individually. `LookupByRelevance` with `n <= 0` returns all accepted documents, not just the best one.
 
 **The result** holds, per document, its ID, the probability that it shares a topic with the input, and how the search found it, with the matching parts. There are no levels, reasons or quotes.
 
 - Handle errors first. A stale passage or incompatible vector space can return `ErrOutdatedIndex`, not a negative answer.
-- `Nothing()`: every **checked** candidate has an answer, and none is related. It says nothing about documents that weren't checked.
+- `Nothing()`: both `Related` and `Undecided` are empty. It says nothing about documents that weren't checked.
 - `Undecided`: checked without a verdict. `RankErr`: the model couldn't finish ordering the results.
-- `Coverage`: retrieved and checked counts, stop reason and whether the candidate limit was reached, per input segment. Set `LookupDepth` explicitly to `MaxCandidates` or more to check the whole retrieved pool of **each** segment. Even then, retrieval is bounded. Sharing a topic does not guarantee a solution.
+- `Coverage`: retrieved and checked counts, stop reason and whether the candidate limit was reached, per input segment. The default minimum of 10 is shared, rounded up to batches with at least one per segment when available. A segment can then stop on a batch with no accepted note, or once it has `n` for a task with `n > 0`. Set `LookupDepth` explicitly to `MaxCandidates` or more to check the whole retrieved pool of **each** segment. Even then, retrieval is bounded.
 
 ### The thorough way
 
-`Find` and `FindRelated` return [Go iterators](integration.md#iterate-over-whole-document-judgements). When iteration starts, a model judges each candidate on its whole text and ranking finishes before the first result. This can take minutes on a local model.
+`Find` and `FindRelated` return [Go iterators](integration.md#iterate-over-whole-document-judgements). When iteration starts, a model judges each candidate (up to 50 by default) on its whole text. Ranking finishes before the first result. This can take minutes on a local model.
 
 - `Find` yields every `Match`, including clear misses. A verdict has a level (`heavily_related`, `partially_related`, `same_domain_only`, `unrelated`), a reason and quotes.
-- `FindRelated` yields up to `n` related notes (all if `n <= 0`), then **all** undecided notes. Each `Finding` embeds its `Match`.
-- Check the iterator error first. Only a successful, empty `FindRelated` iteration means none of the checked candidates was related or undecided.
+- `FindRelated` yields up to `n` related notes (all if `n <= 0`), then **all** undecided notes. Each `Finding` embeds its `Match` and sets either `IsRelated` or `IsUndecided`. The limit doesn't reduce the judging work.
+- Check the iterator error first: a query failure or cancellation ends iteration. `Match.Err` means no verdict for this note; `Match.RankErr` means incomplete ranking. Breaking early can skip undecided notes. Only a successful, empty `FindRelated` iteration means none of the checked candidates was related or undecided.
 
 ## Using it
+
+For a PostgreSQL installation **before its first index promotion** (writer generation 0):
 
 ```go
 var (
@@ -185,7 +199,9 @@ if err != nil {
 }
 ```
 
-See [integration](integration.md) for the details, and [examples/service](../examples/service/main.go) for a runnable version.
+For a runnable example see [examples/service](../examples/service/main.go) and [integration](integration.md).
+
+**After a PostgreSQL switch**, verify the intended writer ID, model and dimensions against `index.ActiveGeneration(ctx)`. Pass `index.ForGeneration(id)` to the cached or streaming index for every writer, including workers and removals. Never let an old process adopt a new ID blindly. Reads follow the active index. Rollback also requires a fresh writer ID. See [the hand-off](index-generations.md#switch-and-hand-off-writers).
 
 ## Parts
 
@@ -193,14 +209,16 @@ See [integration](integration.md) for the details, and [examples/service](../exa
 |---|---|
 | `search` (module root) | `Engine`, `Catalogue`, `Trainer`, and the role interfaces |
 | `contracts` | the behaviour every supplier of a role interface must pass |
-| `adapter/postgresql` | documents, index, queue and catalogue in PostgreSQL |
+| `adapter/postgresql` | documents, processing states, queue, catalogue and index generations, with optional streaming search |
 | `adapter/inmemory` | the index (exact vector scan and BM25) and fake models |
-| `adapter/filestore` | index and catalogue as files, for the command line |
+| `adapter/filestore` | cached or disk-scanned index and catalogue records as files |
 | `adapter/markdowndir` | a directory of Markdown files as documents |
 | `adapter/omlx` | the models of an oMLX server |
 | `adapter/searchcli` | the command line |
 
-**Storage.** Anything which satisfies the role interfaces works. With PostgreSQL, `IndexStore.Migrate` adds a change feed in step 2. A warm lookup refreshes once across segments and reloads changed entries, not every version. Run lookups outside transactions. The exact vector scan and the full in-memory copy per process still grow with the collection.
+**Storage.** The cached index above holds the vectors and BM25 postings in each process. A warm PostgreSQL lookup refreshes once across segments, fetching changes in batches when several IDs changed. It's a live view, not a snapshot. Run lookups outside transactions. `postgresql.Texts` also [batches source reads](batch-reads.md), with fresh revision checks after model work.
+
+If the index won't fit, use `postgresql.StreamingIndex(index)` or `filestore.DiskIndex(dir)` directly. These [exact scans](disk-index.md) trade repeated reads and decoding for less resident memory, without cutting candidates, evidence or judging.
 
 **Models.** A chat model analyses and labels, an embedding model turns text into vectors, and a decision model (such as `d3-turbo`) checks, judges and ranks. With a local server, documents don't leave the machine.
 
@@ -208,7 +226,7 @@ See [integration](integration.md) for the details, and [examples/service](../exa
 
 ## Command line
 
-The command line works on a directory of Markdown files.
+The command line works on a directory of Markdown files. Put flags before the input text. Add `--disk` to any command to scan the same `<data>/index/` files instead of loading them into memory. Omit it next time to switch back. No conversion or backfill is needed. `--data` defaults to `<notes>/.llmate`.
 
 ```sh
 export OMLX_URL=http://127.0.0.1:8000 OMLX_MODEL='<chat model>' OMLX_EMBEDDING_MODEL='<embedding model>'
@@ -223,10 +241,10 @@ go run ./cmd/llmate-search solve --notes ~/notes --top 3 "Calls to the payment p
 | `check` | audits the index against the notes and embedding model; exits nonzero for gaps |
 | `process` | indexes, labels and classifies them |
 | `solve`, `recall` | the two lookups; `--depth 50` checks each full default pool, `--evidence` tries source passages; warnings about partial or capped pools go to stderr |
-| `find` | judges the candidates one by one, with level, reason and quotes |
-| `search` | lists candidates without checking them |
+| `find` | judges whole notes with levels, reasons and quotes; `--top` limits related notes only, `--all` also shows misses and ignores `--top` |
+| `search` | ranks candidates without judging them; `--no-ranking` keeps retrieval order |
 | `related` | the notes related to a stored note |
-| `migrate` | moves the index to another embedding model |
+| `migrate` | [stages and switches](directory-migrations.md) the file index under the data directory lock; `--disk` applies to both indexes |
 | `label`, `propose`, `approve`, `tagged`, and more | the catalogue |
 
 ## How good it is
@@ -251,13 +269,17 @@ A lookup took about 10 to 15 s on the development machine. Its model server take
 | one question per document, five per call | more borderline mistakes, with no quotes as evidence |
 | only the first place was checked for order | places 2 to N may be ordered less well |
 
-[`TestMeasure`](../measuring_test.go) measures both the lookups and `FindRelated` on your own tasks and notes, so that the difference shows.
+Use [`TestMeasure`](../measuring_test.go) with [local labels](../.todo/mvp/common/test-data.md) to compare lookups with `FindRelated`, not to treat either as ground truth. Hold out document families. Report lost answers and new false offers as well as gains.
+
+- [Lookup experiments](lookup-experiments.md) compare depths, candidate limits, thresholds, evidence, vector-only controls, an absolute usefulness test for tasks and topic inputs for conversations. They don't change the defaults.
+- The optional [Markdown channel](markdown-channel.md) adds a list to the same candidate budget. Build its in-memory snapshot from existing entries and sources after processing, and rebuild after changes. It needs no re-embedding.
+- [Capacity replays](capacity.md) measure synthetic retrieval, not model accuracy. Resident indexes were tested at 100k notes with 4,096 dimensions and at one million short notes with 16 dimensions. A separate full-width million-note scan ranked all notes together per channel from a generator, without database I/O or a resident index. [PostgreSQL capacity](postgres-capacity.md) measures commits, deletion markers and cache refresh, not end-to-end service limits.
 
 ## Still open
 
 - Does a mentioned project or domain bring back all its documents? Now only those which share a topic with the input.
 - What is a project: a tag, or a property of a document?
-- Every default, such as the depth of 10, is a first guess until it is measured.
+- Which candidate cap, checking depth and topic cutoff work best? Keep the defaults until measurements on your own notes show what improves and what gets worse.
 
 ## Tests
 
